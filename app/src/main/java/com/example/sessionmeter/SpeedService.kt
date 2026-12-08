@@ -1,33 +1,47 @@
 package com.example.sessionmeter
 
 import android.app.*
+import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.*
 import android.graphics.drawable.Icon
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.TrafficStats
 import android.os.*
+import java.io.File
+import java.util.Locale
 
 class SpeedService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var nm: NotificationManager
     private lateinit var cm: ConnectivityManager
 
-    private var current: Network? = null
+    // فقط شبکه‌های واقعی (بدون VPN) که اینترنت دارن
+    private val nets = HashMap<Network, String?>()
+    private var isFg = false
+    private var fgFailed = false
+
     private var sessionStart = 0L
-    private var baseMobRx = 0L; private var baseMobTx = 0L
-    private var baseTotRx = 0L; private var baseTotTx = 0L
-    private var lastRx = 0L; private var lastTx = 0L; private var lastT = 0L
+    private var sessionBytes = 0L
+    private var last: Map<String, LongArray> = emptyMap()
+    private var lastT = 0L
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            // نشست جدید فقط وقتی شروع می‌شود که قبلاً هیچ اتصالی نبوده
-            if (current == null) resetSession()
-            current = network
+            val wasOffline = nets.isEmpty()
+            if (!nets.containsKey(network)) nets[network] = null
+            if (wasOffline) goOnline()
+        }
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            if (nets.containsKey(network)) nets[network] = linkProperties.interfaceName
         }
         override fun onLost(network: Network) {
-            if (network == current) current = null
+            nets.remove(network)
+            if (nets.isEmpty()) goOffline()
         }
     }
 
@@ -42,73 +56,124 @@ class SpeedService : Service() {
         nm.createNotificationChannel(
             NotificationChannel(CH, "Session meter", NotificationManager.IMPORTANCE_LOW)
         )
-        current = cm.activeNetwork
-        resetSession()
-        val n = build("...", "...", "...", "")
-        if (Build.VERSION.SDK_INT >= 34)
-            startForeground(ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        else startForeground(ID, n)
-        cm.registerDefaultNetworkCallback(callback)
-        handler.post(tick)
+        val req = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        cm.registerNetworkCallback(req, callback, handler)
     }
 
-    override fun onStartCommand(i: android.content.Intent?, f: Int, id: Int) = START_STICKY
-    override fun onBind(i: android.content.Intent?): IBinder? = null
+    override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+        if (!isFg) {
+            // اندروید اجبار می‌کنه بعد از startForegroundService نوتیف نشون بدیم
+            show("Session Meter", "Starting…", "")
+            handler.postDelayed({ if (nets.isEmpty()) goOffline() }, 1500)
+        }
+        return START_STICKY
+    }
+
+    override fun onBind(i: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        handler.removeCallbacks(tick)
+        handler.removeCallbacksAndMessages(null)
         runCatching { cm.unregisterNetworkCallback(callback) }
+        nm.cancel(ID)
         super.onDestroy()
     }
 
-    private fun resetSession() {
-        baseMobRx = TrafficStats.getMobileRxBytes(); baseMobTx = TrafficStats.getMobileTxBytes()
-        baseTotRx = TrafficStats.getTotalRxBytes(); baseTotTx = TrafficStats.getTotalTxBytes()
-        lastRx = baseTotRx; lastTx = baseTotTx
-        lastT = SystemClock.elapsedRealtime()
-        sessionStart = lastT
+    private fun goOnline() {
+        sessionStart = SystemClock.elapsedRealtime()
+        sessionBytes = 0L
+        last = emptyMap()
+        lastT = sessionStart
+        handler.removeCallbacks(tick)
+        handler.postDelayed(tick, 1000)
+        show("↓ 0 B/s   ↑ 0 B/s", "Session: 0 B · 0:00:00", "0|B")
     }
+
+    private fun goOffline() {
+        handler.removeCallbacks(tick)
+        if (isFg) {
+            stopForeground(Service.STOP_FOREGROUND_REMOVE)
+            isFg = false
+        }
+        fgFailed = false
+        nm.cancel(ID)
+    }
+
+    // مصرف واقعی فقط از اینترفیس‌های فیزیکی (Wi-Fi / سیم‌کارت)؛ VPN دوبار شمرده نمی‌شه
+    private fun readCounters(): Map<String, LongArray> {
+        val m = HashMap<String, LongArray>()
+        for (n in nets.values.filterNotNull().toSet()) {
+            val r = readIface(n, "rx_bytes")
+            val t = readIface(n, "tx_bytes")
+            if (r != null && t != null) m[n] = longArrayOf(r, t)
+        }
+        if (m.isEmpty()) {
+            m["total"] = longArrayOf(
+                TrafficStats.getTotalRxBytes().coerceAtLeast(0),
+                TrafficStats.getTotalTxBytes().coerceAtLeast(0)
+            )
+        }
+        return m
+    }
+
+    private fun readIface(name: String, file: String): Long? = try {
+        File("/sys/class/net/$name/statistics/$file").readText().trim().toLong()
+    } catch (e: Exception) { null }
 
     private fun update() {
         val now = SystemClock.elapsedRealtime()
-        val tr = TrafficStats.getTotalRxBytes(); val tt = TrafficStats.getTotalTxBytes()
         val dt = (now - lastT).coerceAtLeast(1) / 1000.0
-        val down = ((tr - lastRx) / dt).toLong().coerceAtLeast(0)
-        val up = ((tt - lastTx) / dt).toLong().coerceAtLeast(0)
-        lastRx = tr; lastTx = tt; lastT = now
+        lastT = now
 
-        val mobRx = (TrafficStats.getMobileRxBytes() - baseMobRx).coerceAtLeast(0)
-        val mobTx = (TrafficStats.getMobileTxBytes() - baseMobTx).coerceAtLeast(0)
-        val wifiRx = ((tr - baseTotRx) - mobRx).coerceAtLeast(0)
-        val wifiTx = ((tt - baseTotTx) - mobTx).coerceAtLeast(0)
-
-        val title: String
-        val text: String
-        val big: String
-        if (current == null) {
-            title = "Disconnected"; text = "Waiting for connection"; big = text
-        } else {
-            title = "↓ ${speed(down)}   ↑ ${speed(up)}"
-            text = "Session ${dur(now - sessionStart)}: ↓${size(mobRx + wifiRx)} ↑${size(mobTx + wifiTx)}"
-            big = "$text\nMobile: ↓${size(mobRx)} ↑${size(mobTx)}\nWi-Fi: ↓${size(wifiRx)} ↑${size(wifiTx)}"
+        val cur = readCounters()
+        var dRx = 0L; var dTx = 0L
+        for ((k, v) in cur) {
+            val p = last[k] ?: continue
+            dRx += if (v[0] >= p[0]) v[0] - p[0] else v[0]
+            dTx += if (v[1] >= p[1]) v[1] - p[1] else v[1]
         }
-        nm.notify(ID, build(title, text, big, if (current == null) "" else iconText(down)))
+        last = cur
+        sessionBytes += dRx + dTx
+
+        val down = (dRx / dt).toLong()
+        val up = (dTx / dt).toLong()
+        show(
+            "↓ ${speed(down)}   ↑ ${speed(up)}",
+            "Session: ${size(sessionBytes)} · ${dur(now - sessionStart)}",
+            iconText(down)
+        )
     }
 
-    private fun build(title: String, text: String, big: String, icon: String): Notification {
+    private fun show(title: String, text: String, icon: String) {
+        val n = build(title, text, icon)
+        if (!isFg && !fgFailed) {
+            try {
+                if (Build.VERSION.SDK_INT >= 34)
+                    startForeground(ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                else startForeground(ID, n)
+                isFg = true
+                return
+            } catch (e: Exception) {
+                fgFailed = true
+            }
+        }
+        nm.notify(ID, n)
+    }
+
+    private fun build(title: String, text: String, icon: String): Notification {
         val parts = if (icon.isEmpty()) listOf("--", "") else icon.split("|")
         return Notification.Builder(this, CH)
             .setSmallIcon(iconOf(parts[0], parts[1]))
             .setContentTitle(title)
             .setContentText(text)
-            .setStyle(Notification.BigTextStyle().bigText(big))
             .setOngoing(true).setOnlyAlertOnce(true).setShowWhen(false)
             .build()
     }
 
-    // متن آیکن نوار وضعیت: عدد سرعت + واحد
     private fun iconText(bps: Long): String = when {
-        bps >= 1_000_000 -> "%.1f|MB".format(bps / 1_000_000.0)
+        bps >= 1_000_000 -> String.format(Locale.US, "%.1f|MB", bps / 1_000_000.0)
         bps >= 1_000 -> "${bps / 1000}|KB"
         else -> "$bps|B"
     }
@@ -126,14 +191,14 @@ class SpeedService : Service() {
 
     private fun speed(b: Long) = "${size(b)}/s"
     private fun size(b: Long): String = when {
-        b >= 1L shl 30 -> "%.2f GB".format(b / 1073741824.0)
-        b >= 1L shl 20 -> "%.1f MB".format(b / 1048576.0)
-        b >= 1L shl 10 -> "%.0f KB".format(b / 1024.0)
+        b >= 1L shl 30 -> String.format(Locale.US, "%.2f GB", b / 1073741824.0)
+        b >= 1L shl 20 -> String.format(Locale.US, "%.1f MB", b / 1048576.0)
+        b >= 1L shl 10 -> String.format(Locale.US, "%.0f KB", b / 1024.0)
         else -> "$b B"
     }
     private fun dur(ms: Long): String {
         val s = ms / 1000
-        return "%d:%02d:%02d".format(s / 3600, s % 3600 / 60, s % 60)
+        return String.format(Locale.US, "%d:%02d:%02d", s / 3600, s % 3600 / 60, s % 60)
     }
 
     companion object { const val CH = "session_meter"; const val ID = 1 }
