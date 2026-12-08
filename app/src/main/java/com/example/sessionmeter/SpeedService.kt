@@ -135,4 +135,77 @@ class SpeedService : Service() {
         val cur = readCounters()
         var dRx = 0L; var dTx = 0L
         for ((k, v) in cur) {
-            val p
+            val p = last[k] ?: continue
+            dRx += if (v[0] >= p[0]) v[0] - p[0] else v[0]
+            dTx += if (v[1] >= p[1]) v[1] - p[1] else v[1]
+        }
+        if (cur.containsKey("total") && isVpnOn()) { dRx /= 2; dTx /= 2 }
+        last = cur
+        sessionBytes += dRx + dTx
+
+        val down = (dRx / dt).toLong()
+        val up = (dTx / dt).toLong()
+        show(
+            "↓ ${speed(down)}   ↑ ${speed(up)}",
+            "Session: ${size(sessionBytes)} · ${dur(now - sessionStart)}",
+            iconText(down)
+        )
+    }
+
+    private fun show(title: String, text: String, icon: String) {
+        val n = build(title, text, icon)
+        if (!isFg && !fgFailed) {
+            try {
+                if (Build.VERSION.SDK_INT >= 34)
+                    startForeground(ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                else startForeground(ID, n)
+                isFg = true
+                return
+            } catch (e: Exception) {
+                fgFailed = true
+            }
+        }
+        nm.notify(ID, n)
+    }
+
+    private fun build(title: String, text: String, icon: String): Notification {
+        val parts = if (icon.isEmpty()) listOf("--", "") else icon.split("|")
+        return Notification.Builder(this, CH)
+            .setSmallIcon(iconOf(parts[0], parts[1]))
+            .setContentTitle(title)
+            .setContentText(text)
+            .setOngoing(true).setOnlyAlertOnce(true).setShowWhen(false)
+            .build()
+    }
+
+    private fun iconText(bps: Long): String = when {
+        bps >= 1_000_000 -> String.format(Locale.US, "%.1f|MB", bps / 1_000_000.0)
+        bps >= 1_000 -> "${bps / 1000}|KB"
+        else -> "$bps|B"
+    }
+
+    private fun iconOf(num: String, unit: String): Icon {
+        val bmp = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE; textAlign = Paint.Align.CENTER; typeface = Typeface.DEFAULT_BOLD
+        }
+        p.textSize = 54f; c.drawText(num, 48f, 52f, p)
+        p.textSize = 34f; c.drawText(unit, 48f, 90f, p)
+        return Icon.createWithBitmap(bmp)
+    }
+
+    private fun speed(b: Long) = "${size(b)}/s"
+    private fun size(b: Long): String = when {
+        b >= 1L shl 30 -> String.format(Locale.US, "%.2f GB", b / 1073741824.0)
+        b >= 1L shl 20 -> String.format(Locale.US, "%.1f MB", b / 1048576.0)
+        b >= 1L shl 10 -> String.format(Locale.US, "%.0f KB", b / 1024.0)
+        else -> "$b B"
+    }
+    private fun dur(ms: Long): String {
+        val s = ms / 1000
+        return String.format(Locale.US, "%d:%02d:%02d", s / 3600, s % 3600 / 60, s % 60)
+    }
+
+    companion object { const val CH = "session_meter"; const val ID = 1 }
+}
