@@ -6,11 +6,7 @@ import android.content.pm.ServiceInfo
 import android.graphics.*
 import android.graphics.drawable.Icon
 import android.net.ConnectivityManager
-import android.net.LinkProperties
-import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.NetworkRequest
-import android.net.TrafficStats
 import android.os.*
 import java.io.File
 import java.util.Locale
@@ -20,30 +16,15 @@ class SpeedService : Service() {
     private lateinit var nm: NotificationManager
     private lateinit var cm: ConnectivityManager
 
-    // فقط شبکه‌های واقعی (بدون VPN) که اینترنت دارن
-    private val nets = HashMap<Network, String?>()
     private var isFg = false
     private var fgFailed = false
 
+    private var wasOnline = false
     private var sessionStart = 0L
     private var sessionBytes = 0L
-    private var last: Map<String, LongArray> = emptyMap()
+    private var lastPhysRx = 0L
+    private var lastPhysTx = 0L
     private var lastT = 0L
-
-    private val callback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) {
-            val wasOffline = nets.isEmpty()
-            if (!nets.containsKey(network)) nets[network] = null
-            if (wasOffline) goOnline()
-        }
-        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-            if (nets.containsKey(network)) nets[network] = linkProperties.interfaceName
-        }
-        override fun onLost(network: Network) {
-            nets.remove(network)
-            if (nets.isEmpty()) goOffline()
-        }
-    }
 
     private val tick = object : Runnable {
         override fun run() { update(); handler.postDelayed(this, 1000) }
@@ -56,19 +37,11 @@ class SpeedService : Service() {
         nm.createNotificationChannel(
             NotificationChannel(CH, "Session meter", NotificationManager.IMPORTANCE_LOW)
         )
-        val req = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            .build()
-        cm.registerNetworkCallback(req, callback, handler)
+        handler.postDelayed(tick, 1000)
     }
 
     override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
-        if (!isFg) {
-            // اندروید اجبار می‌کنه بعد از startForegroundService نوتیف نشون بدیم
-            show("Session Meter", "Starting…", "")
-            handler.postDelayed({ if (nets.isEmpty()) goOffline() }, 1500)
-        }
+        if (!isFg) show("Session Meter", "Starting…", "")
         return START_STICKY
     }
 
@@ -76,75 +49,84 @@ class SpeedService : Service() {
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
-        runCatching { cm.unregisterNetworkCallback(callback) }
         nm.cancel(ID)
         super.onDestroy()
     }
 
-    private fun goOnline() {
-        sessionStart = SystemClock.elapsedRealtime()
-        sessionBytes = 0L
-        last = emptyMap()
-        lastT = sessionStart
-        handler.removeCallbacks(tick)
-        handler.postDelayed(tick, 1000)
-        show("↓ 0 B/s   ↑ 0 B/s", "Session: 0 B · 0:00:00", "0|B")
+    private fun isOnline(): Boolean {
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
-    private fun goOffline() {
-        handler.removeCallbacks(tick)
-        if (isFg) {
-            stopForeground(Service.STOP_FOREGROUND_REMOVE)
-            isFg = false
+    // فقط رابط‌های فیزیکی: فایل device زیر /sys/class/net وجود دارد
+    // lo و tun0 و ppp0 و tap0 این فایل را ندارند
+    private fun physicalInterfaces(): List<String> {
+        val dir = File("/sys/class/net")
+        val files = dir.listFiles() ?: return emptyList()
+        return files.map { it.name }.filter { name ->
+            name != "lo" && File("/sys/class/net/$name/device").exists()
         }
-        fgFailed = false
-        nm.cancel(ID)
-    }
-
-    // اگه VPN روشن باشه، TrafficStats هر بایت رو دو بار می‌شماره
-    private fun isVpnOn(): Boolean =
-        cm.getNetworkCapabilities(cm.activeNetwork)
-            ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
-
-    // مصرف واقعی فقط از اینترفیس‌های فیزیکی (Wi-Fi / سیم‌کارت)؛ VPN دوبار شمرده نمی‌شه
-    private fun readCounters(): Map<String, LongArray> {
-        val m = HashMap<String, LongArray>()
-        for (n in nets.values.filterNotNull().toSet()) {
-            val r = readIface(n, "rx_bytes")
-            val t = readIface(n, "tx_bytes")
-            if (r != null && t != null) m[n] = longArrayOf(r, t)
-        }
-        if (m.isEmpty()) {
-            m["total"] = longArrayOf(
-                TrafficStats.getTotalRxBytes().coerceAtLeast(0),
-                TrafficStats.getTotalTxBytes().coerceAtLeast(0)
-            )
-        }
-        return m
     }
 
     private fun readIface(name: String, file: String): Long? = try {
         File("/sys/class/net/$name/statistics/$file").readText().trim().toLong()
-    } catch (e: Exception) { null }
+    } catch (_: Exception) { null }
+
+    private fun readPhysCounters(): Pair<Long, Long> {
+        var rx = 0L
+        var tx = 0L
+        for (name in physicalInterfaces()) {
+            rx += readIface(name, "rx_bytes") ?: 0L
+            tx += readIface(name, "tx_bytes") ?: 0L
+        }
+        return Pair(rx, tx)
+    }
 
     private fun update() {
+        val online = isOnline()
+        if (online && !wasOnline) {
+            wasOnline = true
+            sessionStart = SystemClock.elapsedRealtime()
+            sessionBytes = 0L
+            lastPhysRx = 0L
+            lastPhysTx = 0L
+            lastT = 0L
+        }
+        if (!online) {
+            if (wasOnline) {
+                wasOnline = false
+                if (isFg) {
+                    stopForeground(Service.STOP_FOREGROUND_REMOVE)
+                    isFg = false
+                    fgFailed = false
+                }
+                nm.cancel(ID)
+            }
+            return
+        }
+
         val now = SystemClock.elapsedRealtime()
+        val (physRx, physTx) = readPhysCounters()
+        if (lastT == 0L) {
+            lastPhysRx = physRx
+            lastPhysTx = physTx
+            lastT = now
+            show("↓ 0 B/s   ↑ 0 B/s", "Session: 0 B · 0:00:00", "0|B")
+            return
+        }
+
         val dt = (now - lastT).coerceAtLeast(1) / 1000.0
+        // اگر شمارنده ریست شد (مثلاً ری‌استارت درایور)، از صفر بشمار
+        val dRx = if (physRx >= lastPhysRx) physRx - lastPhysRx else physRx
+        val dTx = if (physTx >= lastPhysTx) physTx - lastPhysTx else physTx
+        lastPhysRx = physRx
+        lastPhysTx = physTx
         lastT = now
 
-        val cur = readCounters()
-        var dRx = 0L; var dTx = 0L
-        for ((k, v) in cur) {
-            val p = last[k] ?: continue
-            dRx += if (v[0] >= p[0]) v[0] - p[0] else v[0]
-            dTx += if (v[1] >= p[1]) v[1] - p[1] else v[1]
-        }
-        if (cur.containsKey("total") && isVpnOn()) { dRx /= 2; dTx /= 2 }
-        last = cur
         sessionBytes += dRx + dTx
-
         val down = (dRx / dt).toLong()
         val up = (dTx / dt).toLong()
+
         show(
             "↓ ${speed(down)}   ↑ ${speed(up)}",
             "Session: ${size(sessionBytes)} · ${dur(now - sessionStart)}",
@@ -161,7 +143,7 @@ class SpeedService : Service() {
                 else startForeground(ID, n)
                 isFg = true
                 return
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 fgFailed = true
             }
         }
