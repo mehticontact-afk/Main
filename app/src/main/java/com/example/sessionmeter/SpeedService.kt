@@ -1,30 +1,35 @@
 package com.example.sessionmeter
 
 import android.app.*
+import android.app.usage.NetworkStatsManager
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.*
 import android.graphics.drawable.Icon
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.TrafficStats
 import android.os.*
-import java.io.File
 import java.util.Locale
 
 class SpeedService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var nm: NotificationManager
     private lateinit var cm: ConnectivityManager
+    private lateinit var nsm: NetworkStatsManager
 
     private var isFg = false
     private var fgFailed = false
 
     private var wasOnline = false
-    private var sessionStart = 0L
-    private var sessionBytes = 0L
-    private var lastPhysRx = 0L
-    private var lastPhysTx = 0L
+    private var sessionStartEpoch = 0L
+    private var sessionStartElapsed = 0L
+    private var baseTotalRx = 0L
+    private var baseTotalTx = 0L
+    private var lastRx = 0L
+    private var lastTx = 0L
     private var lastT = 0L
+    private var useNsm = true
 
     private val tick = object : Runnable {
         override fun run() { update(); handler.postDelayed(this, 1000) }
@@ -34,17 +39,15 @@ class SpeedService : Service() {
         super.onCreate()
         nm = getSystemService(NotificationManager::class.java)
         cm = getSystemService(ConnectivityManager::class.java)
+        nsm = getSystemService(NetworkStatsManager::class.java)
         nm.createNotificationChannel(
             NotificationChannel(CH, "Session meter", NotificationManager.IMPORTANCE_LOW)
         )
+        show("Session Meter", "Starting…", "")
         handler.postDelayed(tick, 1000)
     }
 
-    override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
-        if (!isFg) show("Session Meter", "Starting…", "")
-        return START_STICKY
-    }
-
+    override fun onStartCommand(i: Intent?, f: Int, id: Int): Int = START_STICKY
     override fun onBind(i: Intent?): IBinder? = null
 
     override fun onDestroy() {
@@ -58,39 +61,56 @@ class SpeedService : Service() {
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
-    // فقط رابط‌های فیزیکی: فایل device زیر /sys/class/net وجود دارد
-    // lo و tun0 و ppp0 و tap0 این فایل را ندارند
-    private fun physicalInterfaces(): List<String> {
-        val dir = File("/sys/class/net")
-        val files = dir.listFiles() ?: return emptyList()
-        return files.map { it.name }.filter { name ->
-            name != "lo" && File("/sys/class/net/$name/device").exists()
-        }
+    private fun isVpnActive(): Boolean {
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
     }
 
-    private fun readIface(name: String, file: String): Long? = try {
-        File("/sys/class/net/$name/statistics/$file").readText().trim().toLong()
-    } catch (_: Exception) { null }
+    private fun canUseNsm(): Boolean = try {
+        nsm.querySummaryForDevice(
+            ConnectivityManager.TYPE_WIFI, null,
+            System.currentTimeMillis() - 60_000, System.currentTimeMillis()
+        )
+        true
+    } catch (_: Exception) { false }
 
-    private fun readPhysCounters(): Pair<Long, Long> {
-        var rx = 0L
-        var tx = 0L
-        for (name in physicalInterfaces()) {
-            rx += readIface(name, "rx_bytes") ?: 0L
-            tx += readIface(name, "tx_bytes") ?: 0L
+    private fun querySession(): Pair<Long, Long> {
+        if (useNsm) {
+            val start = sessionStartEpoch
+            val end = System.currentTimeMillis()
+            if (start > 0L && end > start) {
+                var rx = 0L; var tx = 0L
+                try {
+                    val wifi = nsm.querySummaryForDevice(ConnectivityManager.TYPE_WIFI, null, start, end)
+                    rx += wifi.rxBytes; tx += wifi.txBytes
+                } catch (_: Exception) { }
+                try {
+                    val mob = nsm.querySummaryForDevice(ConnectivityManager.TYPE_MOBILE, null, start, end)
+                    rx += mob.rxBytes; tx += mob.txBytes
+                } catch (_: Exception) { }
+                return Pair(rx, tx)
+            }
         }
-        return Pair(rx, tx)
+        val tr = TrafficStats.getTotalRxBytes()
+        val tt = TrafficStats.getTotalTxBytes()
+        if (tr == TrafficStats.UNSUPPORTED.toLong() || tt == TrafficStats.UNSUPPORTED.toLong())
+            return Pair(0L, 0L)
+        var drx = (tr - baseTotalRx).coerceAtLeast(0)
+        var dtx = (tt - baseTotalTx).coerceAtLeast(0)
+        if (isVpnActive()) { drx /= 2; dtx /= 2 }
+        return Pair(drx, dtx)
     }
 
     private fun update() {
         val online = isOnline()
         if (online && !wasOnline) {
             wasOnline = true
-            sessionStart = SystemClock.elapsedRealtime()
-            sessionBytes = 0L
-            lastPhysRx = 0L
-            lastPhysTx = 0L
-            lastT = 0L
+            sessionStartEpoch = System.currentTimeMillis()
+            sessionStartElapsed = SystemClock.elapsedRealtime()
+            baseTotalRx = TrafficStats.getTotalRxBytes().coerceAtLeast(0)
+            baseTotalTx = TrafficStats.getTotalTxBytes().coerceAtLeast(0)
+            lastRx = 0L; lastTx = 0L; lastT = 0L
+            useNsm = canUseNsm()
         }
         if (!online) {
             if (wasOnline) {
@@ -106,30 +126,26 @@ class SpeedService : Service() {
         }
 
         val now = SystemClock.elapsedRealtime()
-        val (physRx, physTx) = readPhysCounters()
+        val (rx, tx) = querySession()
+
         if (lastT == 0L) {
-            lastPhysRx = physRx
-            lastPhysTx = physTx
-            lastT = now
+            lastRx = rx; lastTx = tx; lastT = now
             show("↓ 0 B/s   ↑ 0 B/s", "Session: 0 B · 0:00:00", "0|B")
             return
         }
 
         val dt = (now - lastT).coerceAtLeast(1) / 1000.0
-        // اگر شمارنده ریست شد (مثلاً ری‌استارت درایور)، از صفر بشمار
-        val dRx = if (physRx >= lastPhysRx) physRx - lastPhysRx else physRx
-        val dTx = if (physTx >= lastPhysTx) physTx - lastPhysTx else physTx
-        lastPhysRx = physRx
-        lastPhysTx = physTx
-        lastT = now
+        val dRx = if (rx >= lastRx) rx - lastRx else rx
+        val dTx = if (tx >= lastTx) tx - lastTx else tx
+        lastRx = rx; lastTx = tx; lastT = now
 
-        sessionBytes += dRx + dTx
-        val down = (dRx / dt).toLong()
-        val up = (dTx / dt).toLong()
+        val down = (dRx / dt).toLong().coerceAtLeast(0)
+        val up = (dTx / dt).toLong().coerceAtLeast(0)
+        val session = rx + tx
 
         show(
             "↓ ${speed(down)}   ↑ ${speed(up)}",
-            "Session: ${size(sessionBytes)} · ${dur(now - sessionStart)}",
+            "Session: ${size(session)} · ${dur(now - sessionStartElapsed)}",
             iconText(down)
         )
     }
@@ -143,9 +159,7 @@ class SpeedService : Service() {
                 else startForeground(ID, n)
                 isFg = true
                 return
-            } catch (_: Exception) {
-                fgFailed = true
-            }
+            } catch (_: Exception) { fgFailed = true }
         }
         nm.notify(ID, n)
     }
