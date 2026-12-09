@@ -6,13 +6,11 @@ import android.content.pm.ServiceInfo
 import android.graphics.*
 import android.graphics.drawable.Icon
 import android.net.ConnectivityManager
-import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.TrafficStats
 import android.os.*
-import java.io.File
 import java.util.Locale
 
 class SpeedService : Service() {
@@ -20,28 +18,22 @@ class SpeedService : Service() {
     private lateinit var nm: NotificationManager
     private lateinit var cm: ConnectivityManager
 
-    private val nets = HashMap<Network, String?>()
+    // فقط شبکه‌های واقعی (بدون VPN) که اینترنت دارن
+    private val nets = HashSet<Network>()
     private var isFg = false
     private var fgFailed = false
 
     private var sessionStart = 0L
     private var sessionBytes = 0L
-    private var last: Map<String, LongArray> = emptyMap()
     private var lastT = 0L
-
-    // ---- دیباگ ----
-    private var dbgBase: Map<String, LongArray> = emptyMap()
-    private var tsBaseRx = 0L
-    private var tsBaseTx = 0L
+    // [mobileRx, mobileTx, totalRx, totalTx]
+    private var lastC = LongArray(4)
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             val wasOffline = nets.isEmpty()
-            if (!nets.containsKey(network)) nets[network] = null
+            nets.add(network)
             if (wasOffline) goOnline()
-        }
-        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-            if (nets.containsKey(network)) nets[network] = linkProperties.interfaceName
         }
         override fun onLost(network: Network) {
             nets.remove(network)
@@ -87,11 +79,8 @@ class SpeedService : Service() {
     private fun goOnline() {
         sessionStart = SystemClock.elapsedRealtime()
         sessionBytes = 0L
-        last = emptyMap()
         lastT = sessionStart
-        dbgBase = snapshotAll()
-        tsBaseRx = TrafficStats.getTotalRxBytes().coerceAtLeast(0)
-        tsBaseTx = TrafficStats.getTotalTxBytes().coerceAtLeast(0)
+        lastC = readNow()
         handler.removeCallbacks(tick)
         handler.postDelayed(tick, 1000)
         show("↓ 0 B/s   ↑ 0 B/s", "Session: 0 B · 0:00:00", "0|B", "")
@@ -111,88 +100,56 @@ class SpeedService : Service() {
         cm.getNetworkCapabilities(cm.activeNetwork)
             ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
 
-    private fun readCounters(): Map<String, LongArray> {
-        val m = HashMap<String, LongArray>()
-        for (n in nets.values.filterNotNull().toSet()) {
-            val r = readIface(n, "rx_bytes")
-            val t = readIface(n, "tx_bytes")
-            if (r != null && t != null) m[n] = longArrayOf(r, t)
-        }
-        if (m.isEmpty()) {
-            m["total"] = longArrayOf(
-                TrafficStats.getTotalRxBytes().coerceAtLeast(0),
-                TrafficStats.getTotalTxBytes().coerceAtLeast(0)
-            )
-        }
-        return m
-    }
+    private fun readNow() = longArrayOf(
+        TrafficStats.getMobileRxBytes().coerceAtLeast(0),
+        TrafficStats.getMobileTxBytes().coerceAtLeast(0),
+        TrafficStats.getTotalRxBytes().coerceAtLeast(0),
+        TrafficStats.getTotalTxBytes().coerceAtLeast(0)
+    )
 
-    private fun readIface(name: String, file: String): Long? = try {
-        File("/sys/class/net/$name/statistics/$file").readText().trim().toLong()
-    } catch (e: Exception) { null }
-
-    // عکس لحظه‌ای از همه‌ی اینترفیس‌ها (فقط برای دیباگ)
-    private fun snapshotAll(): Map<String, LongArray> {
-        val m = HashMap<String, LongArray>()
-        val names = File("/sys/class/net").list() ?: return m
-        for (n in names) {
-            if (n == "lo") continue
-            val r = readIface(n, "rx_bytes")
-            val t = readIface(n, "tx_bytes")
-            if (r != null && t != null) m[n] = longArrayOf(r, t)
-        }
-        return m
-    }
-
-    private fun debugText(): String {
-        val sb = StringBuilder()
-        val src = if (last.containsKey("total")) "FALLBACK(TrafficStats)" else last.keys.joinToString("+")
-        sb.append("src=").append(src).append("\n")
-        sb.append("nets=").append(nets.size).append(" vpn=").append(isVpnOn()).append("\n")
-        val tsRx = (TrafficStats.getTotalRxBytes() - tsBaseRx).coerceAtLeast(0)
-        val tsTx = (TrafficStats.getTotalTxBytes() - tsBaseTx).coerceAtLeast(0)
-        sb.append("TrafficStats raw: D ").append(size(tsRx)).append(" U ").append(size(tsTx)).append("\n")
-        val now = snapshotAll()
-        if (now.isEmpty()) {
-            sb.append("sysfs: unreadable")
-        } else {
-            for ((k, v) in now) {
-                val b = dbgBase[k] ?: continue
-                val dr = (v[0] - b[0]).coerceAtLeast(0)
-                val dtx = (v[1] - b[1]).coerceAtLeast(0)
-                if (dr + dtx > 50_000) {
-                    sb.append(k).append(": D ").append(size(dr)).append(" U ").append(size(dtx)).append("\n")
-                }
-            }
-        }
-        return sb.toString().trim()
-    }
+    private fun diff(now: Long, before: Long): Long = if (now >= before) now - before else now
 
     private fun update() {
         val now = SystemClock.elapsedRealtime()
         val dt = (now - lastT).coerceAtLeast(1) / 1000.0
         lastT = now
 
-        val cur = readCounters()
-        var dRx = 0L; var dTx = 0L
-        for ((k, v) in cur) {
-            val p = last[k] ?: continue
-            dRx += if (v[0] >= p[0]) v[0] - p[0] else v[0]
-            dTx += if (v[1] >= p[1]) v[1] - p[1] else v[1]
+        val c = readNow()
+        val p = lastC
+        lastC = c
+        val dMobRx = diff(c[0], p[0]); val dMobTx = diff(c[1], p[1])
+        val dTotRx = diff(c[2], p[2]); val dTotTx = diff(c[3], p[3])
+
+        var cellular = false
+        var wifi = false
+        for (n in nets) {
+            val caps = cm.getNetworkCapabilities(n) ?: continue
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) cellular = true
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) wifi = true
         }
-        if (cur.containsKey("total") && isVpnOn()) { dRx /= 2; dTx /= 2 }
-        last = cur
+        val vpn = isVpnOn()
+
+        var dRx = 0L; var dTx = 0L
+        // سیم‌کارت: شمارنده‌ی موبایل خود سیستم (دقیق، VPN دوبار نمی‌شماره)
+        if (cellular) { dRx += dMobRx; dTx += dMobTx }
+        // وای‌فای: کل منهای موبایل؛ با VPN تقریباً نصف می‌کنیم
+        if (wifi || !cellular) {
+            var r = (dTotRx - dMobRx).coerceAtLeast(0)
+            var t = (dTotTx - dMobTx).coerceAtLeast(0)
+            if (vpn) { r /= 2; t /= 2 }
+            dRx += r; dTx += t
+        }
         sessionBytes += dRx + dTx
 
         val down = (dRx / dt).toLong()
         val up = (dTx / dt).toLong()
-        val tag = if (cur.containsKey("total")) "FALLBACK" else cur.keys.joinToString("+")
+        val mode = if (wifi && cellular) "wifi+mobile" else if (cellular) "mobile" else if (wifi) "wifi" else "other"
         val line = "Session: ${size(sessionBytes)} · ${dur(now - sessionStart)}"
         show(
             "↓ ${speed(down)}   ↑ ${speed(up)}",
-            "$line [$tag]",
+            line,
             iconText(down),
-            line + "\n" + debugText()
+            "$line\nmode=$mode vpn=$vpn"
         )
     }
 
