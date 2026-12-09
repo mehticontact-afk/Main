@@ -65,8 +65,11 @@ class SpeedService : Service() {
         pruneOld()
         loadToday()
         if (AutoStart.isEnabled(this)) AutoStart.registerNetworkTrigger(this)
+        // کانال قدیمی عدد ۱ روی آیکون نشون می‌داد
+        runCatching { nm.deleteNotificationChannel("session_meter") }
         nm.createNotificationChannel(
             NotificationChannel(CH, "Session meter", NotificationManager.IMPORTANCE_LOW)
+                .apply { setShowBadge(false) }
         )
         val req = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -295,7 +298,7 @@ class SpeedService : Service() {
     }
 
     companion object {
-        const val CH = "session_meter"
+        const val CH = "session_meter_v2"
         const val ID = 1
         @Volatile var liveDay = -1L
         @Volatile var liveWifi = 0L
