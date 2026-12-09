@@ -1,241 +1,304 @@
 package com.example.sessionmeter
 
-import android.Manifest
-import android.app.Activity
+import android.app.*
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
-import android.os.Build
-import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.provider.Settings
-import android.text.SpannableStringBuilder
+import android.content.SharedPreferences
+import android.content.pm.ServiceInfo
+import android.graphics.*
+import android.graphics.drawable.Icon
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.TrafficStats
+import android.os.*
+import android.text.SpannableString
 import android.text.Spanned
-import android.text.style.ForegroundColorSpan
-import android.text.style.RelativeSizeSpan
-import android.view.Gravity
-import android.view.ViewGroup
-import android.widget.Button
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
-import java.text.SimpleDateFormat
-import java.util.Calendar
+import android.text.style.StyleSpan
 import java.util.Locale
 import java.util.TimeZone
 
-class MainActivity : Activity() {
-    private val BG = 0xFF0E1621.toInt()
-    private val CARD = 0xFF1A2230.toInt()
-    private val ACCENT = 0xFF3DA5F5.toInt()
-    private val WHITE = 0xFFFFFFFF.toInt()
-    private val GRAY = 0xFF9AA4B2.toInt()
-    private val DAYS = 30
-    private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
-    private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
-
+class SpeedService : Service() {
     private val handler = Handler(Looper.getMainLooper())
-    private lateinit var tv7: TextView
-    private lateinit var tv30: TextView
-    private lateinit var tvMonth: TextView
-    private val dayTotals = ArrayList<TextView>()
-    private val dayDetails = ArrayList<TextView>()
+    private lateinit var nm: NotificationManager
+    private lateinit var cm: ConnectivityManager
+    private lateinit var prefs: SharedPreferences
 
-    private val refresher = object : Runnable {
-        override fun run() { refresh(); handler.postDelayed(this, 2000) }
+    // فقط شبکه‌های واقعی (بدون VPN) که اینترنت دارن
+    private val nets = HashSet<Network>()
+    private var isFg = false
+    private var fgFailed = false
+
+    private var sessionStart = 0L
+    private var sessionBytes = 0L
+    private var lastT = 0L
+    // [mobileRx, mobileTx, totalRx, totalTx]
+    private var lastC = LongArray(4)
+
+    // مصرف روزانه
+    private var dayKey = 0L
+    private var todayWifi = 0L
+    private var todayMob = 0L
+    private var ticks = 0
+
+    private val callback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            val wasOffline = nets.isEmpty()
+            nets.add(network)
+            if (wasOffline) goOnline()
+        }
+        override fun onLost(network: Network) {
+            nets.remove(network)
+            if (nets.isEmpty()) goOffline()
+        }
     }
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        window.statusBarColor = BG
-        window.navigationBarColor = BG
-
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
-
-        val svc = Intent(this, SpeedService::class.java)
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(24), dp(16), dp(24))
-        }
-
-        // عنوان
-        content.addView(TextView(this).apply {
-            text = "ITM"
-            textSize = 32f
-            setTextColor(WHITE)
-            typeface = Typeface.DEFAULT_BOLD
-        }, lp(MATCH, WRAP))
-
-        // دکمه‌های Start / Stop
-        val ctrl = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        ctrl.addView(btn("Start", ACCENT) { startForegroundService(svc) }, lp(0, dp(48), 1f, 0, dp(8)))
-        ctrl.addView(btn("Stop", CARD) { stopService(svc) }, lp(0, dp(48), 1f))
-        content.addView(ctrl, lp(MATCH, WRAP, 0f, dp(16)))
-
-        // کارت‌های خلاصه
-        tv7 = bigValue(); tv30 = bigValue(); tvMonth = bigValue()
-        val sum = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        sum.addView(summaryCard("Last 7 Days", tv7), lp(0, WRAP, 1f, 0, dp(8)))
-        sum.addView(summaryCard("Last 30 Days", tv30), lp(0, WRAP, 1f, 0, dp(8)))
-        sum.addView(summaryCard("This Month", tvMonth), lp(0, WRAP, 1f))
-        content.addView(sum, lp(MATCH, WRAP, 0f, dp(20)))
-
-        // عنوان بخش
-        content.addView(TextView(this).apply {
-            text = "Daily Usage History"
-            textSize = 20f
-            setTextColor(WHITE)
-            typeface = Typeface.DEFAULT_BOLD
-        }, lp(MATCH, WRAP, 0f, dp(28)))
-
-        // کارت هر روز
-        val fmtDate = SimpleDateFormat("MMMM dd, yyyy", Locale.US)
-        val fmtDay = SimpleDateFormat("EEEE", Locale.US)
-        for (i in 0 until DAYS) {
-            val cal = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -i) }
-            val title = if (i == 0) "Today" else fmtDate.format(cal.time)
-            val weekday = fmtDay.format(cal.time)
-
-            val tTitle = TextView(this).apply {
-                text = title; textSize = 17f; setTextColor(WHITE); typeface = Typeface.DEFAULT_BOLD
-            }
-            val tTotal = TextView(this).apply {
-                textSize = 18f; setTextColor(ACCENT); typeface = Typeface.DEFAULT_BOLD
-                gravity = Gravity.END; text = "0 B"
-            }
-            val tWeek = TextView(this).apply { text = weekday; textSize = 14f; setTextColor(GRAY) }
-            val tDetail = TextView(this).apply {
-                textSize = 12f; setTextColor(GRAY); gravity = Gravity.END; text = "Wi-Fi 0 B   Mobile 0 B"
-            }
-            dayTotals.add(tTotal)
-            dayDetails.add(tDetail)
-
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                background = round(CARD, 18)
-                setPadding(dp(16), dp(14), dp(16), dp(14))
-            }
-            card.addView(pair(tTitle, tTotal), lp(MATCH, WRAP))
-            card.addView(pair(tWeek, tDetail), lp(MATCH, WRAP, 0f, dp(4)))
-            content.addView(card, lp(MATCH, WRAP, 0f, dp(10)))
-        }
-
-        // پایین صفحه
-        content.addView(TextView(this).apply {
-            text = "Usage is recorded while the service is running (Start)."
-            textSize = 12f; setTextColor(GRAY)
-        }, lp(MATCH, WRAP, 0f, dp(20)))
-        content.addView(btn("Battery settings (Unrestricted)", CARD) {
-            try { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
-            catch (e: Exception) { }
-        }, lp(MATCH, dp(48), 0f, dp(12)))
-
-        setContentView(ScrollView(this).apply {
-            setBackgroundColor(BG)
-            isFillViewport = true
-            addView(content)
-        })
+    private val tick = object : Runnable {
+        override fun run() { update(); handler.postDelayed(this, 1000) }
     }
 
-    override fun onResume() { super.onResume(); handler.post(refresher) }
-    override fun onPause() { super.onPause(); handler.removeCallbacks(refresher) }
+    override fun onCreate() {
+        super.onCreate()
+        nm = getSystemService(NotificationManager::class.java)
+        cm = getSystemService(ConnectivityManager::class.java)
+        prefs = getSharedPreferences("usage", MODE_PRIVATE)
+        pruneOld()
+        loadToday()
+        if (AutoStart.isEnabled(this)) AutoStart.registerNetworkTrigger(this)
+        nm.createNotificationChannel(
+            NotificationChannel(CH, "Session meter", NotificationManager.IMPORTANCE_LOW)
+        )
+        val req = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        cm.registerNetworkCallback(req, callback, handler)
+    }
 
-    // ---------- داده ----------
+    override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+        if (!isFg) {
+            show("Session Meter", "Starting...", "", "")
+            handler.postDelayed({ if (nets.isEmpty()) goOffline() }, 1500)
+        }
+        return START_STICKY
+    }
+
+    override fun onBind(i: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        runCatching { cm.unregisterNetworkCallback(callback) }
+        saveToday()
+        nm.cancel(ID)
+        super.onDestroy()
+    }
+
+    // ---------- مصرف روزانه ----------
     private fun currentDay(): Long {
         val now = System.currentTimeMillis()
         return (now + TimeZone.getDefault().getOffset(now)) / 86_400_000L
     }
 
-    private fun refresh() {
-        val p = getSharedPreferences("usage", MODE_PRIVATE)
-        val today = currentDay()
-        val dom = Calendar.getInstance().get(Calendar.DAY_OF_MONTH)
-        var s7 = 0L; var s30 = 0L; var sm = 0L
-        for (i in 0 until 31) {
-            val w = p.getLong("w_${today - i}", 0L)
-            val m = p.getLong("m_${today - i}", 0L)
-            val t = w + m
-            if (i < 7) s7 += t
-            if (i < 30) s30 += t
-            if (i < dom) sm += t
-            if (i < DAYS) {
-                dayTotals[i].text = size(t)
-                dayDetails[i].text = "Wi-Fi ${size(w)}   Mobile ${size(m)}"
+    private fun loadToday() {
+        dayKey = currentDay()
+        todayWifi = prefs.getLong("w_$dayKey", 0L)
+        todayMob = prefs.getLong("m_$dayKey", 0L)
+        publishLive()
+    }
+
+    // مقدار زنده برای صفحه‌ی برنامه (بدون تأخیر ذخیره روی دیسک)
+    private fun publishLive() {
+        liveDay = dayKey
+        liveWifi = todayWifi
+        liveMob = todayMob
+    }
+
+    private fun saveToday() {
+        prefs.edit()
+            .putLong("w_$dayKey", todayWifi)
+            .putLong("m_$dayKey", todayMob)
+            .apply()
+    }
+
+    private fun todayTotal() = todayWifi + todayMob
+
+    private fun pruneOld() {
+        val cut = currentDay() - 45
+        val e = prefs.edit()
+        for (k in prefs.all.keys) {
+            if (k.length > 2 && k[1] == '_') {
+                if (k[0] == 'd') { e.remove(k); continue }   // کلیدهای نسخه‌ی قبلی
+                val d = k.substring(2).toLongOrNull() ?: continue
+                if (d < cut) e.remove(k)
             }
         }
-        tv7.text = styled(s7)
-        tv30.text = styled(s30)
-        tvMonth.text = styled(sm)
+        e.apply()
     }
 
-    // ---------- ابزار ظاهر ----------
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
-
-    private fun lp(w: Int, h: Int, weight: Float = 0f, top: Int = 0, end: Int = 0) =
-        LinearLayout.LayoutParams(w, h, weight).apply { topMargin = top; marginEnd = end }
-
-    private fun round(color: Int, radiusDp: Int) = GradientDrawable().apply {
-        setColor(color); cornerRadius = dp(radiusDp).toFloat()
+    // ---------- شروع / پایان نشست ----------
+    private fun goOnline() {
+        sessionStart = SystemClock.elapsedRealtime()
+        sessionBytes = 0L
+        lastT = sessionStart
+        lastC = readNow()
+        loadToday()
+        handler.removeCallbacks(tick)
+        handler.postDelayed(tick, 1000)
+        show(
+            "↓ 0 B/s   ↑ 0 B/s",
+            "Session: 0 B · Today: ${size(todayTotal())}",
+            "0|B",
+            "Session: 0 B · 0:00:00\nToday: ${size(todayTotal())}"
+        )
     }
 
-    private fun btn(label: String, color: Int, onClick: () -> Unit) = Button(this).apply {
-        text = label
-        isAllCaps = false
-        setTextColor(WHITE)
-        textSize = 16f
-        background = round(color, 14)
-        setOnClickListener { onClick() }
+    private fun goOffline() {
+        handler.removeCallbacks(tick)
+        saveToday()
+        if (isFg) {
+            stopForeground(Service.STOP_FOREGROUND_REMOVE)
+            isFg = false
+        }
+        fgFailed = false
+        nm.cancel(ID)
     }
 
-    private fun pair(left: TextView, right: TextView) = LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
-        addView(left, lp(0, WRAP, 1f))
-        addView(right, lp(WRAP, WRAP))
+    private fun isVpnOn(): Boolean =
+        cm.getNetworkCapabilities(cm.activeNetwork)
+            ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+
+    private fun readNow() = longArrayOf(
+        TrafficStats.getMobileRxBytes().coerceAtLeast(0),
+        TrafficStats.getMobileTxBytes().coerceAtLeast(0),
+        TrafficStats.getTotalRxBytes().coerceAtLeast(0),
+        TrafficStats.getTotalTxBytes().coerceAtLeast(0)
+    )
+
+    private fun diff(now: Long, before: Long): Long = if (now >= before) now - before else now
+
+    private fun update() {
+        val now = SystemClock.elapsedRealtime()
+        val dt = (now - lastT).coerceAtLeast(1) / 1000.0
+        lastT = now
+
+        val c = readNow()
+        val p = lastC
+        lastC = c
+        val dMobRx = diff(c[0], p[0]); val dMobTx = diff(c[1], p[1])
+        val dTotRx = diff(c[2], p[2]); val dTotTx = diff(c[3], p[3])
+
+        var cellular = false
+        var wifi = false
+        for (n in nets) {
+            val caps = cm.getNetworkCapabilities(n) ?: continue
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) cellular = true
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) wifi = true
+        }
+        val vpn = isVpnOn()
+
+        var dRx = 0L; var dTx = 0L
+        var mobBytes = 0L; var wifiBytes = 0L
+        // سیم‌کارت: شمارنده‌ی موبایل خود سیستم (دقیق)
+        if (cellular) { dRx += dMobRx; dTx += dMobTx; mobBytes = dMobRx + dMobTx }
+        // وای‌فای: کل منهای موبایل؛ با VPN روی این گوشی حدود ۴ برابر شمرده می‌شه
+        if (wifi || !cellular) {
+            var r = (dTotRx - dMobRx).coerceAtLeast(0)
+            var t = (dTotTx - dMobTx).coerceAtLeast(0)
+            if (vpn) { r /= 4; t /= 4 }
+            dRx += r; dTx += t
+            wifiBytes = r + t
+        }
+        val delta = dRx + dTx
+        sessionBytes += delta
+
+        // روزانه (با عوض شدن روز، خودکار از صفر شروع می‌شه)
+        val dk = currentDay()
+        if (dk != dayKey) { saveToday(); loadToday() }
+        todayMob += mobBytes
+        todayWifi += wifiBytes
+        publishLive()
+        ticks++
+        if (ticks % 5 == 0) saveToday()
+
+        val down = (dRx / dt).toLong()
+        val up = (dTx / dt).toLong()
+        val mode = if (wifi && cellular) "wifi+mobile" else if (cellular) "mobile" else if (wifi) "wifi" else "other"
+        show(
+            "↓ ${speed(down)}   ↑ ${speed(up)}",
+            "Session: ${size(sessionBytes)} · Today: ${size(todayTotal())}",
+            iconText(down),
+            "Session: ${size(sessionBytes)} · ${dur(now - sessionStart)}\nToday: ${size(todayTotal())}\nmode=$mode vpn=$vpn"
+        )
     }
 
-    private fun bigValue() = TextView(this).apply {
-        textSize = 18f
-        setTextColor(WHITE)
-        typeface = Typeface.DEFAULT_BOLD
-        gravity = Gravity.CENTER
-        maxLines = 1
-        text = "—"
+    private fun show(title: String, text: String, icon: String, big: String) {
+        val n = build(title, text, icon, big)
+        if (!isFg && !fgFailed) {
+            try {
+                if (Build.VERSION.SDK_INT >= 34)
+                    startForeground(ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                else startForeground(ID, n)
+                isFg = true
+                return
+            } catch (e: Exception) {
+                fgFailed = true
+            }
+        }
+        nm.notify(ID, n)
     }
 
-    private fun summaryCard(label: String, value: TextView) = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        gravity = Gravity.CENTER_HORIZONTAL
-        background = round(CARD, 18)
-        setPadding(dp(8), dp(14), dp(8), dp(14))
-        addView(TextView(this@MainActivity).apply {
-            text = label; textSize = 13f; setTextColor(GRAY); gravity = Gravity.CENTER
-        }, lp(MATCH, WRAP))
-        addView(value, lp(MATCH, WRAP, 0f, dp(6)))
+    private fun build(title: String, text: String, icon: String, big: String): Notification {
+        val parts = if (icon.isEmpty()) listOf("--", "") else icon.split("|")
+        val b = Notification.Builder(this, CH)
+            .setSmallIcon(iconOf(parts[0], parts[1]))
+            .setContentTitle(bold(title))
+            .setContentText(bold(text))
+            .setOngoing(true).setOnlyAlertOnce(true).setShowWhen(false)
+        if (big.isNotEmpty()) b.setStyle(Notification.BigTextStyle().bigText(bold(big)))
+        return b.build()
     }
 
-    // ---------- فرمت اندازه ----------
-    private fun styled(b: Long): SpannableStringBuilder {
-        val (num, unit) = split(b)
-        val sb = SpannableStringBuilder("$num $unit")
-        val start = num.length + 1
-        sb.setSpan(RelativeSizeSpan(0.65f), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        sb.setSpan(ForegroundColorSpan(ACCENT), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        return sb
+    private fun bold(t: String): CharSequence {
+        if (t.isEmpty()) return t
+        val sp = SpannableString(t)
+        sp.setSpan(StyleSpan(Typeface.BOLD), 0, t.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        return sp
     }
 
-    private fun split(b: Long): Pair<String, String> = when {
-        b >= 1L shl 30 -> Pair(String.format(Locale.US, "%.2f", b / 1073741824.0), "GB")
-        b >= 1L shl 20 -> Pair(String.format(Locale.US, "%.1f", b / 1048576.0), "MB")
-        b >= 1L shl 10 -> Pair(String.format(Locale.US, "%.0f", b / 1024.0), "KB")
-        else -> Pair("$b", "B")
+    private fun iconText(bps: Long): String = when {
+        bps >= 1_000_000 -> String.format(Locale.US, "%.1f|MB", bps / 1_000_000.0)
+        bps >= 1_000 -> "${bps / 1000}|KB"
+        else -> "$bps|B"
     }
 
-    private fun size(b: Long): String {
-        val (n, u) = split(b)
-        return "$n $u"
+    private fun iconOf(num: String, unit: String): Icon {
+        val bmp = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE; textAlign = Paint.Align.CENTER; typeface = Typeface.DEFAULT_BOLD
+        }
+        p.textSize = 54f; c.drawText(num, 48f, 52f, p)
+        p.textSize = 34f; c.drawText(unit, 48f, 90f, p)
+        return Icon.createWithBitmap(bmp)
+    }
+
+    private fun speed(b: Long) = "${size(b)}/s"
+    private fun size(b: Long): String = when {
+        b >= 1L shl 30 -> String.format(Locale.US, "%.2f GB", b / 1073741824.0)
+        b >= 1L shl 20 -> String.format(Locale.US, "%.1f MB", b / 1048576.0)
+        b >= 1L shl 10 -> String.format(Locale.US, "%.0f KB", b / 1024.0)
+        else -> "$b B"
+    }
+    private fun dur(ms: Long): String {
+        val s = ms / 1000
+        return String.format(Locale.US, "%d:%02d:%02d", s / 3600, s % 3600 / 60, s % 60)
+    }
+
+    companion object {
+        const val CH = "session_meter"
+        const val ID = 1
+        @Volatile var liveDay = -1L
+        @Volatile var liveWifi = 0L
+        @Volatile var liveMob = 0L
     }
 }
