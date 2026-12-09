@@ -1,35 +1,53 @@
 package com.example.sessionmeter
 
 import android.app.*
-import android.app.usage.NetworkStatsManager
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.*
 import android.graphics.drawable.Icon
 import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.TrafficStats
 import android.os.*
+import java.io.File
 import java.util.Locale
 
 class SpeedService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var nm: NotificationManager
     private lateinit var cm: ConnectivityManager
-    private lateinit var nsm: NetworkStatsManager
 
+    private val nets = HashMap<Network, String?>()
     private var isFg = false
     private var fgFailed = false
 
-    private var wasOnline = false
-    private var sessionStartEpoch = 0L
-    private var sessionStartElapsed = 0L
-    private var baseTotalRx = 0L
-    private var baseTotalTx = 0L
-    private var lastRx = 0L
-    private var lastTx = 0L
+    private var sessionStart = 0L
+    private var sessionBytes = 0L
+    private var last: Map<String, LongArray> = emptyMap()
     private var lastT = 0L
-    private var useNsm = true
+
+    // ---- دیباگ ----
+    private var dbgBase: Map<String, LongArray> = emptyMap()
+    private var tsBaseRx = 0L
+    private var tsBaseTx = 0L
+
+    private val callback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            val wasOffline = nets.isEmpty()
+            if (!nets.containsKey(network)) nets[network] = null
+            if (wasOffline) goOnline()
+        }
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            if (nets.containsKey(network)) nets[network] = linkProperties.interfaceName
+        }
+        override fun onLost(network: Network) {
+            nets.remove(network)
+            if (nets.isEmpty()) goOffline()
+        }
+    }
 
     private val tick = object : Runnable {
         override fun run() { update(); handler.postDelayed(this, 1000) }
@@ -39,119 +57,147 @@ class SpeedService : Service() {
         super.onCreate()
         nm = getSystemService(NotificationManager::class.java)
         cm = getSystemService(ConnectivityManager::class.java)
-        nsm = getSystemService(NetworkStatsManager::class.java)
         nm.createNotificationChannel(
             NotificationChannel(CH, "Session meter", NotificationManager.IMPORTANCE_LOW)
         )
-        show("Session Meter", "Starting…", "")
-        handler.postDelayed(tick, 1000)
+        val req = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        cm.registerNetworkCallback(req, callback, handler)
     }
 
-    override fun onStartCommand(i: Intent?, f: Int, id: Int): Int = START_STICKY
+    override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+        if (!isFg) {
+            show("Session Meter", "Starting...", "", "")
+            handler.postDelayed({ if (nets.isEmpty()) goOffline() }, 1500)
+        }
+        return START_STICKY
+    }
+
     override fun onBind(i: Intent?): IBinder? = null
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
+        runCatching { cm.unregisterNetworkCallback(callback) }
         nm.cancel(ID)
         super.onDestroy()
     }
 
-    private fun isOnline(): Boolean {
-        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    private fun goOnline() {
+        sessionStart = SystemClock.elapsedRealtime()
+        sessionBytes = 0L
+        last = emptyMap()
+        lastT = sessionStart
+        dbgBase = snapshotAll()
+        tsBaseRx = TrafficStats.getTotalRxBytes().coerceAtLeast(0)
+        tsBaseTx = TrafficStats.getTotalTxBytes().coerceAtLeast(0)
+        handler.removeCallbacks(tick)
+        handler.postDelayed(tick, 1000)
+        show("↓ 0 B/s   ↑ 0 B/s", "Session: 0 B · 0:00:00", "0|B", "")
     }
 
-    private fun isVpnActive(): Boolean {
-        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
-        return caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+    private fun goOffline() {
+        handler.removeCallbacks(tick)
+        if (isFg) {
+            stopForeground(Service.STOP_FOREGROUND_REMOVE)
+            isFg = false
+        }
+        fgFailed = false
+        nm.cancel(ID)
     }
 
-    private fun canUseNsm(): Boolean = try {
-        nsm.querySummaryForDevice(
-            ConnectivityManager.TYPE_WIFI, null,
-            System.currentTimeMillis() - 60_000, System.currentTimeMillis()
-        )
-        true
-    } catch (_: Exception) { false }
+    private fun isVpnOn(): Boolean =
+        cm.getNetworkCapabilities(cm.activeNetwork)
+            ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
 
-    private fun querySession(): Pair<Long, Long> {
-        if (useNsm) {
-            val start = sessionStartEpoch
-            val end = System.currentTimeMillis()
-            if (start > 0L && end > start) {
-                var rx = 0L; var tx = 0L
-                try {
-                    val wifi = nsm.querySummaryForDevice(ConnectivityManager.TYPE_WIFI, null, start, end)
-                    rx += wifi.rxBytes; tx += wifi.txBytes
-                } catch (_: Exception) { }
-                try {
-                    val mob = nsm.querySummaryForDevice(ConnectivityManager.TYPE_MOBILE, null, start, end)
-                    rx += mob.rxBytes; tx += mob.txBytes
-                } catch (_: Exception) { }
-                return Pair(rx, tx)
+    private fun readCounters(): Map<String, LongArray> {
+        val m = HashMap<String, LongArray>()
+        for (n in nets.values.filterNotNull().toSet()) {
+            val r = readIface(n, "rx_bytes")
+            val t = readIface(n, "tx_bytes")
+            if (r != null && t != null) m[n] = longArrayOf(r, t)
+        }
+        if (m.isEmpty()) {
+            m["total"] = longArrayOf(
+                TrafficStats.getTotalRxBytes().coerceAtLeast(0),
+                TrafficStats.getTotalTxBytes().coerceAtLeast(0)
+            )
+        }
+        return m
+    }
+
+    private fun readIface(name: String, file: String): Long? = try {
+        File("/sys/class/net/$name/statistics/$file").readText().trim().toLong()
+    } catch (e: Exception) { null }
+
+    // عکس لحظه‌ای از همه‌ی اینترفیس‌ها (فقط برای دیباگ)
+    private fun snapshotAll(): Map<String, LongArray> {
+        val m = HashMap<String, LongArray>()
+        val names = File("/sys/class/net").list() ?: return m
+        for (n in names) {
+            if (n == "lo") continue
+            val r = readIface(n, "rx_bytes")
+            val t = readIface(n, "tx_bytes")
+            if (r != null && t != null) m[n] = longArrayOf(r, t)
+        }
+        return m
+    }
+
+    private fun debugText(): String {
+        val sb = StringBuilder()
+        val src = if (last.containsKey("total")) "FALLBACK(TrafficStats)" else last.keys.joinToString("+")
+        sb.append("src=").append(src).append("\n")
+        sb.append("nets=").append(nets.size).append(" vpn=").append(isVpnOn()).append("\n")
+        val tsRx = (TrafficStats.getTotalRxBytes() - tsBaseRx).coerceAtLeast(0)
+        val tsTx = (TrafficStats.getTotalTxBytes() - tsBaseTx).coerceAtLeast(0)
+        sb.append("TrafficStats raw: D ").append(size(tsRx)).append(" U ").append(size(tsTx)).append("\n")
+        val now = snapshotAll()
+        if (now.isEmpty()) {
+            sb.append("sysfs: unreadable")
+        } else {
+            for ((k, v) in now) {
+                val b = dbgBase[k] ?: continue
+                val dr = (v[0] - b[0]).coerceAtLeast(0)
+                val dtx = (v[1] - b[1]).coerceAtLeast(0)
+                if (dr + dtx > 50_000) {
+                    sb.append(k).append(": D ").append(size(dr)).append(" U ").append(size(dtx)).append("\n")
+                }
             }
         }
-        val tr = TrafficStats.getTotalRxBytes()
-        val tt = TrafficStats.getTotalTxBytes()
-        if (tr == TrafficStats.UNSUPPORTED.toLong() || tt == TrafficStats.UNSUPPORTED.toLong())
-            return Pair(0L, 0L)
-        var drx = (tr - baseTotalRx).coerceAtLeast(0)
-        var dtx = (tt - baseTotalTx).coerceAtLeast(0)
-        if (isVpnActive()) { drx /= 2; dtx /= 2 }
-        return Pair(drx, dtx)
+        return sb.toString().trim()
     }
 
     private fun update() {
-        val online = isOnline()
-        if (online && !wasOnline) {
-            wasOnline = true
-            sessionStartEpoch = System.currentTimeMillis()
-            sessionStartElapsed = SystemClock.elapsedRealtime()
-            baseTotalRx = TrafficStats.getTotalRxBytes().coerceAtLeast(0)
-            baseTotalTx = TrafficStats.getTotalTxBytes().coerceAtLeast(0)
-            lastRx = 0L; lastTx = 0L; lastT = 0L
-            useNsm = canUseNsm()
-        }
-        if (!online) {
-            if (wasOnline) {
-                wasOnline = false
-                if (isFg) {
-                    stopForeground(Service.STOP_FOREGROUND_REMOVE)
-                    isFg = false
-                    fgFailed = false
-                }
-                nm.cancel(ID)
-            }
-            return
-        }
-
         val now = SystemClock.elapsedRealtime()
-        val (rx, tx) = querySession()
-
-        if (lastT == 0L) {
-            lastRx = rx; lastTx = tx; lastT = now
-            show("↓ 0 B/s   ↑ 0 B/s", "Session: 0 B · 0:00:00", "0|B")
-            return
-        }
-
         val dt = (now - lastT).coerceAtLeast(1) / 1000.0
-        val dRx = if (rx >= lastRx) rx - lastRx else rx
-        val dTx = if (tx >= lastTx) tx - lastTx else tx
-        lastRx = rx; lastTx = tx; lastT = now
+        lastT = now
 
-        val down = (dRx / dt).toLong().coerceAtLeast(0)
-        val up = (dTx / dt).toLong().coerceAtLeast(0)
-        val session = rx + tx
+        val cur = readCounters()
+        var dRx = 0L; var dTx = 0L
+        for ((k, v) in cur) {
+            val p = last[k] ?: continue
+            dRx += if (v[0] >= p[0]) v[0] - p[0] else v[0]
+            dTx += if (v[1] >= p[1]) v[1] - p[1] else v[1]
+        }
+        if (cur.containsKey("total") && isVpnOn()) { dRx /= 2; dTx /= 2 }
+        last = cur
+        sessionBytes += dRx + dTx
 
+        val down = (dRx / dt).toLong()
+        val up = (dTx / dt).toLong()
+        val tag = if (cur.containsKey("total")) "FALLBACK" else cur.keys.joinToString("+")
+        val line = "Session: ${size(sessionBytes)} · ${dur(now - sessionStart)}"
         show(
             "↓ ${speed(down)}   ↑ ${speed(up)}",
-            "Session: ${size(session)} · ${dur(now - sessionStartElapsed)}",
-            iconText(down)
+            "$line [$tag]",
+            iconText(down),
+            line + "\n" + debugText()
         )
     }
 
-    private fun show(title: String, text: String, icon: String) {
-        val n = build(title, text, icon)
+    private fun show(title: String, text: String, icon: String, big: String) {
+        val n = build(title, text, icon, big)
         if (!isFg && !fgFailed) {
             try {
                 if (Build.VERSION.SDK_INT >= 34)
@@ -159,19 +205,22 @@ class SpeedService : Service() {
                 else startForeground(ID, n)
                 isFg = true
                 return
-            } catch (_: Exception) { fgFailed = true }
+            } catch (e: Exception) {
+                fgFailed = true
+            }
         }
         nm.notify(ID, n)
     }
 
-    private fun build(title: String, text: String, icon: String): Notification {
+    private fun build(title: String, text: String, icon: String, big: String): Notification {
         val parts = if (icon.isEmpty()) listOf("--", "") else icon.split("|")
-        return Notification.Builder(this, CH)
+        val b = Notification.Builder(this, CH)
             .setSmallIcon(iconOf(parts[0], parts[1]))
             .setContentTitle(title)
             .setContentText(text)
             .setOngoing(true).setOnlyAlertOnce(true).setShowWhen(false)
-            .build()
+        if (big.isNotEmpty()) b.setStyle(Notification.BigTextStyle().bigText(big))
+        return b.build()
     }
 
     private fun iconText(bps: Long): String = when {
