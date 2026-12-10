@@ -148,9 +148,9 @@ class SpeedService : Service() {
         handler.removeCallbacks(tick)
         handler.postDelayed(tick, 1000)
         show(
-            "↓ 0 B/s   ↑ 0 B/s",
+            "↓ 0 KB/s   ↑ 0 KB/s",
             "Session: 0 B · Today: ${size(todayTotal())}",
-            "0|B",
+            "0|KB",
             "Session: 0 B · 0:00:00\nToday: ${size(todayTotal())}"
         )
     }
@@ -270,22 +270,35 @@ class SpeedService : Service() {
 
     private fun iconText(bps: Long): String = when {
         bps >= 1_000_000 -> String.format(Locale.US, "%.1f|MB", bps / 1_000_000.0)
-        bps >= 1_000 -> "${bps / 1000}|KB"
-        else -> "$bps|B"
+        else -> "${bps / 1000}|KB"
     }
 
     private fun iconOf(num: String, unit: String): Icon {
         val bmp = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
         val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE; textAlign = Paint.Align.CENTER; typeface = Typeface.DEFAULT_BOLD
+            color = Color.WHITE; textAlign = Paint.Align.CENTER
+            typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+            isFakeBoldText = true
         }
-        p.textSize = 54f; c.drawText(num, 48f, 52f, p)
-        p.textSize = 34f; c.drawText(unit, 48f, 90f, p)
+        // عدد سرعت: بزرگ‌تر؛ اگه جا نشد خودش جمع می‌شه
+        p.textSize = 66f
+        val width = p.measureText(num)
+        if (width > 94f) p.textScaleX = 94f / width
+        c.drawText(num, 48f, 56f, p)
+        p.textScaleX = 1f
+        p.textSize = 38f
+        c.drawText(unit, 44f, 93f, p)
+        // نقطه‌ی روشن بودن VPN
+        if (isVpnOn()) c.drawCircle(85f, 81f, 10f, p)
         return Icon.createWithBitmap(bmp)
     }
 
-    private fun speed(b: Long) = "${size(b)}/s"
+    // سرعت از KB شروع می‌شه
+    private fun speed(b: Long): String =
+        if (b >= 1L shl 20) "${size(b)}/s"
+        else String.format(Locale.US, "%.0f KB/s", b / 1024.0)
+
     private fun size(b: Long): String = when {
         b >= 1L shl 30 -> String.format(Locale.US, "%.2f GB", b / 1073741824.0)
         b >= 1L shl 20 -> String.format(Locale.US, "%.1f MB", b / 1048576.0)
