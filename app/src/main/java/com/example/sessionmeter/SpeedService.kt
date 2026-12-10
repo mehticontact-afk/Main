@@ -281,14 +281,17 @@ class SpeedService : Service() {
             typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
             isFakeBoldText = true
         }
-        // عدد سرعت: بزرگ‌تر؛ اگه جا نشد خودش جمع می‌شه
+        // عدد سرعت: بزرگ و بولد؛ اگه جا نشد خودش جمع می‌شه
         p.textSize = 66f
         val width = p.measureText(num)
         if (width > 94f) p.textScaleX = 94f / width
         c.drawText(num, 48f, 56f, p)
+        // واحد (KB / MB): معمولی و وسط
         p.textScaleX = 1f
+        p.typeface = Typeface.create("sans-serif-condensed", Typeface.NORMAL)
+        p.isFakeBoldText = false
         p.textSize = 38f
-        c.drawText(unit, 44f, 93f, p)
+        c.drawText(unit, 48f, 93f, p)
         // نقطه‌ی روشن بودن VPN
         if (isVpnOn()) c.drawCircle(85f, 81f, 10f, p)
         return Icon.createWithBitmap(bmp)
