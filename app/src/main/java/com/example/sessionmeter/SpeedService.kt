@@ -177,7 +177,8 @@ class SpeedService : Service() {
         TrafficStats.getTotalTxBytes().coerceAtLeast(0)
     )
 
-    private fun diff(now: Long, before: Long): Long = if (now >= before) now - before else now
+    // اگه شمارنده صفر یا کم شده باشه، اون لحظه حساب نمی‌شه
+    private fun diff(now: Long, before: Long): Long = if (before > 0 && now >= before) now - before else 0L
 
     private fun update() {
         val now = SystemClock.elapsedRealtime()
