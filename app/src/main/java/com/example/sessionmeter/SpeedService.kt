@@ -286,14 +286,13 @@ class SpeedService : Service() {
         val width = p.measureText(num)
         if (width > 94f) p.textScaleX = 94f / width
         c.drawText(num, 48f, 56f, p)
-        // واحد (KB / MB): معمولی و وسط
+        // واحد (KB / MB): بولد ملایم‌تر از عدد، و وسط
         p.textScaleX = 1f
-        p.typeface = Typeface.create("sans-serif-condensed", Typeface.NORMAL)
         p.isFakeBoldText = false
-        p.textSize = 38f
-        c.drawText(unit, 48f, 93f, p)
+        p.textSize = 44f
+        c.drawText(unit, 48f, 94f, p)
         // نقطه‌ی روشن بودن VPN
-        if (isVpnOn()) c.drawCircle(85f, 81f, 10f, p)
+        if (isVpnOn()) c.drawCircle(87f, 82f, 8f, p)
         return Icon.createWithBitmap(bmp)
     }
 
